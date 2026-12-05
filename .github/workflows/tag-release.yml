@@ -1,0 +1,136 @@
+# Gives every push to main an annotated semver tag, vX.Y.Z, so what shipped has a name.
+#
+# - A merge from a release/vX.Y.Z branch gets that version.
+# - Any other push gets the next patch after the highest vX.Y.Z tag.
+# - A repo whose .github/tag-release.conf says mode=releases-only tags release merges only.
+#
+# The tag only labels the commit: it starts no deploy. Canonical copy and docs:
+# atonetti/claude-config, .github/workflows/tag-release.yml and docs/tag-release.md.
+# Copy it unchanged into each repo; anything repo-specific goes in .github/tag-release.conf.
+name: Tag release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Tag the pushed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          semver='^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+          summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+
+          # Mode: every-push unless .github/tag-release.conf at this commit says otherwise.
+          mode=every-push
+          err=$(mktemp)
+          if conf=$(gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/$REPO/contents/.github/tag-release.conf?ref=$SHA" 2>"$err"); then
+            set_mode=$(printf '%s\n' "$conf" | sed -n 's/^mode=//p' | tail -n 1)
+            mode=${set_mode:-$mode}
+          elif ! grep -q 'HTTP 404' "$err"; then
+            cat "$err" >&2
+            echo "::error::Could not read .github/tag-release.conf"
+            exit 1
+          fi
+          case $mode in
+            every-push|releases-only) ;;
+            *) echo "::error::Unknown mode '$mode' in .github/tag-release.conf"; exit 1 ;;
+          esac
+
+          # Every vX.Y.Z tag with the commit it points at ("<commit> <tag>").
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          tags=$(git -c http.extraheader="AUTHORIZATION: basic $auth" \
+              ls-remote --tags "https://github.com/$REPO.git" 'v*' | awk -F'\t' '
+            { t = $2; sub(/^refs\/tags\//, "", t)
+              if (t ~ /\^\{\}$/) { sub(/\^\{\}$/, "", t); peeled[t] = $1 } else { obj[t] = $1 } }
+            END { for (t in obj) print ((t in peeled) ? peeled[t] : obj[t]), t }' \
+            | re=$semver awk '$2 ~ ENVIRON["re"]')
+
+          existing=$(printf '%s\n' "$tags" | awk -v s="$SHA" '$1 == s { print $2; exit }')
+          if [ -n "$existing" ]; then
+            echo "$SHA is already tagged $existing. Nothing to do."
+            exit 0
+          fi
+          latest=$(printf '%s\n' "$tags" | awk 'NF { print $2 }' \
+            | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+          latest=${latest:+v$latest}
+
+          # A newer commit already carries the latest tag (a rerun of an old push): leave it.
+          if [ -n "$latest" ]; then
+            latest_commit=$(printf '%s\n' "$tags" | awk -v t="$latest" '$2 == t { print $1 }')
+            status=$(gh api "repos/$REPO/compare/$SHA...$latest_commit" | jq -r .status)
+            if [ "$status" = ahead ]; then
+              echo "$latest is on a later commit than $SHA. Nothing to do."
+              exit 0
+            fi
+          fi
+
+          # The pull request this push merged, if any.
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" | jq -r --arg s "$SHA" '
+            [.[] | select(.merged_at != null and .merge_commit_sha == $s)][0]
+            | if . == null then "" else "\(.number)\t\(.head.ref)\t\(.title)" end')
+          number=$(printf '%s' "$pr" | cut -f1)
+          branch=$(printf '%s' "$pr" | cut -f2)
+          title=$(printf '%s' "$pr" | cut -f3-)
+          subject=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
+          if [ -z "$branch" ] && [[ $subject =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\ [^/]+/(.+)$ ]]; then
+            number=${BASH_REMATCH[1]}
+            branch=${BASH_REMATCH[2]}
+          fi
+
+          if [[ $branch == release/* ]]; then
+            version=${branch#release/}
+            if ! [[ $version =~ $semver ]]; then
+              echo "::error::Branch $branch is not release/vX.Y.Z"
+              exit 1
+            fi
+            if printf '%s\n' "$tags" | awk -v t="$version" '$2 == t { f = 1 } END { exit !f }'; then
+              echo "::error::$version is already a tag on another commit; release/$version cannot reuse it"
+              exit 1
+            fi
+            if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "${version#v}" \
+                | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "${latest#v}" ]; then
+              echo "::error::$branch is not above the latest tag, $latest"
+              exit 1
+            fi
+          elif [ "$mode" = releases-only ]; then
+            echo "Not a release/vX.Y.Z merge, and this repo tags releases only. Nothing to do."
+            exit 0
+          elif [ -z "$latest" ]; then
+            echo "::error::No vX.Y.Z tag yet. Tag the starting version by hand first (docs/tag-release.md in atonetti/claude-config)."
+            exit 1
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            version="v$major.$minor.$((patch + 1))"
+          fi
+
+          if [ -n "$number" ]; then
+            message="$version: ${title:-$branch} (#$number)"
+          else
+            message="$version: $subject"
+          fi
+          tag_object=$(gh api -X POST "repos/$REPO/git/tags" \
+            -f tag="$version" -f message="$message" -f object="$SHA" -f type=commit \
+            -f 'tagger[name]=github-actions[bot]' \
+            -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' \
+            -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | jq -r .sha)
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$version" -f sha="$tag_object" > /dev/null
+          echo "Tagged $SHA as $version"
+          echo "Tagged \`${SHA:0:7}\` as **$version**: ${message#*: }" >> "$summary"
