@@ -17,6 +17,8 @@ permissions:
   contents: write
   pull-requests: read
 
+# One run at a time, so numbers follow merge order. GitHub keeps only the newest pending run
+# and cancels the one it replaces, so each run also tags merges a cancelled run missed.
 concurrency:
   group: tag-release
   cancel-in-progress: false
@@ -62,75 +64,118 @@ jobs:
               if (t ~ /\^\{\}$/) { sub(/\^\{\}$/, "", t); peeled[t] = $1 } else { obj[t] = $1 } }
             END { for (t in obj) print ((t in peeled) ? peeled[t] : obj[t]), t }' \
             | re=$semver awk '$2 ~ ENVIRON["re"]')
+          # awk reads to the end in both helpers: a reader that quits early can kill the
+          # writer with SIGPIPE, which pipefail turns into a failed step.
+          tag_at() { printf '%s\n' "$tags" | awk -v s="$1" '$1 == s && !f { print $2; f = 1 }'; }
+          latest_tag() { printf '%s\n' "$tags" | awk 'NF { print $2 }' \
+            | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | sed 's/^./v&/'; }
+          # The pushed commit fails the run; an earlier one being caught up only warns.
+          fail() {
+            if [ "$1" = "$SHA" ]; then echo "::error::$2"; exit 1; fi
+            echo "::warning::${1:0:7} left untagged: $2"
+          }
 
-          existing=$(printf '%s\n' "$tags" | awk -v s="$SHA" '$1 == s { print $2; exit }')
+          existing=$(tag_at "$SHA")
           if [ -n "$existing" ]; then
             echo "$SHA is already tagged $existing. Nothing to do."
             exit 0
           fi
-          latest=$(printf '%s\n' "$tags" | awk 'NF { print $2 }' \
-            | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
-          latest=${latest:+v$latest}
+          latest=$(latest_tag)
 
-          # A newer commit already carries the latest tag (a rerun of an old push): leave it.
+          # Merges a cancelled run never tagged. GitHub keeps one pending run per concurrency
+          # group, so a third push during a run cancels the second push's run. Each pull
+          # request merge is its own push, so the untagged merge commits on main's
+          # first-parent line since the highest tag are those pushes, oldest first. Direct
+          # pushes caught this way stay untagged: their commits can't be told apart afterward.
+          # The subject only picks candidates; each is tagged only if GitHub records a merged
+          # pull request for it (below), since anyone can write a commit subject.
+          pending=""
           if [ -n "$latest" ]; then
             latest_commit=$(printf '%s\n' "$tags" | awk -v t="$latest" '$2 == t { print $1 }')
-            status=$(gh api "repos/$REPO/compare/$SHA...$latest_commit" | jq -r .status)
-            if [ "$status" = ahead ]; then
+            compare=$(gh api "repos/$REPO/compare/$latest_commit...$SHA")
+            status=$(jq -r .status <<< "$compare")
+            # A newer commit already carries the latest tag (a rerun of an old push): leave it.
+            if [ "$status" = behind ]; then
               echo "$latest is on a later commit than $SHA. Nothing to do."
               exit 0
             fi
+            if [ "$status" = ahead ]; then
+              pending=$(jq -r --arg head "$SHA" --arg mode "$mode" '
+                (reduce .commits[] as $c ({}; .[$c.sha] = $c)) as $by
+                | [$head | recurse($by[.].parents[0].sha // empty)] | reverse | .[1:-1][]
+                | select(($by[.].parents | length) >= 2)
+                | select($by[.].commit.message | split("\n")[0]
+                    | test("^Merge pull request #[0-9]+ from [^/]+/")
+                      and ($mode == "every-push" or test(" from [^/]+/release/")))' <<< "$compare")
+              pending=$(for c in $pending; do [ -n "$(tag_at "$c")" ] || echo "$c"; done)
+              count=$(printf '%s' "$pending" | grep -c . || true)
+              if [ "$count" -gt 10 ]; then
+                echo "::warning::$count untagged merges since $latest; tagging only $SHA. Tag any that need it by hand."
+                pending=""
+              fi
+            fi
           fi
 
-          # The pull request this push merged, if any.
-          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" | jq -r --arg s "$SHA" '
-            [.[] | select(.merged_at != null and .merge_commit_sha == $s)][0]
-            | if . == null then "" else "\(.number)\t\(.head.ref)\t\(.title)" end')
-          number=$(printf '%s' "$pr" | cut -f1)
-          branch=$(printf '%s' "$pr" | cut -f2)
-          title=$(printf '%s' "$pr" | cut -f3-)
-          subject=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n 1)
-          if [ -z "$branch" ] && [[ $subject =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\ [^/]+/(.+)$ ]]; then
-            number=${BASH_REMATCH[1]}
-            branch=${BASH_REMATCH[2]}
-          fi
+          for commit in $pending $SHA; do
+            if [ "$commit" = "$SHA" ]; then
+              subject=${COMMIT_MESSAGE%%$'\n'*}
+            else
+              subject=$(jq -r --arg s "$commit" \
+                '.commits[] | select(.sha == $s) | .commit.message | split("\n")[0]' <<< "$compare")
+              echo "Catching up ${commit:0:7}, a merge whose run never tagged it: $subject"
+            fi
+            latest=$(latest_tag)
 
-          if [[ $branch == release/* ]]; then
-            version=${branch#release/}
-            if ! [[ $version =~ $semver ]]; then
-              echo "::error::Branch $branch is not release/vX.Y.Z"
-              exit 1
+            # The pull request this push merged, if any.
+            pr=$(gh api "repos/$REPO/commits/$commit/pulls" | jq -r --arg s "$commit" '
+              [.[] | select(.merged_at != null and .merge_commit_sha == $s)][0]
+              | if . == null then "" else "\(.number)\t\(.head.ref)\t\(.title)" end')
+            number=$(printf '%s' "$pr" | cut -f1)
+            branch=$(printf '%s' "$pr" | cut -f2)
+            title=$(printf '%s' "$pr" | cut -f3-)
+            if [ -z "$branch" ] && [ "$commit" != "$SHA" ]; then
+              fail "$commit" "GitHub records no merged pull request for it"; continue
             fi
-            if printf '%s\n' "$tags" | awk -v t="$version" '$2 == t { f = 1 } END { exit !f }'; then
-              echo "::error::$version is already a tag on another commit; release/$version cannot reuse it"
-              exit 1
+            if [ -z "$branch" ] && [[ $subject =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\ [^/]+/(.+)$ ]]; then
+              number=${BASH_REMATCH[1]}
+              branch=${BASH_REMATCH[2]}
             fi
-            if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "${version#v}" \
-                | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "${latest#v}" ]; then
-              echo "::error::$branch is not above the latest tag, $latest"
-              exit 1
-            fi
-          elif [ "$mode" = releases-only ]; then
-            echo "Not a release/vX.Y.Z merge, and this repo tags releases only. Nothing to do."
-            exit 0
-          elif [ -z "$latest" ]; then
-            echo "::error::No vX.Y.Z tag yet. Tag the starting version by hand first (docs/tag-release.md in atonetti/claude-config)."
-            exit 1
-          else
-            IFS=. read -r major minor patch <<< "${latest#v}"
-            version="v$major.$minor.$((patch + 1))"
-          fi
 
-          if [ -n "$number" ]; then
-            message="$version: ${title:-$branch} (#$number)"
-          else
-            message="$version: $subject"
-          fi
-          tag_object=$(gh api -X POST "repos/$REPO/git/tags" \
-            -f tag="$version" -f message="$message" -f object="$SHA" -f type=commit \
-            -f 'tagger[name]=github-actions[bot]' \
-            -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' \
-            -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | jq -r .sha)
-          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$version" -f sha="$tag_object" > /dev/null
-          echo "Tagged $SHA as $version"
-          echo "Tagged \`${SHA:0:7}\` as **$version**: ${message#*: }" >> "$summary"
+            if [[ $branch == release/* ]]; then
+              version=${branch#release/}
+              if ! [[ $version =~ $semver ]]; then
+                fail "$commit" "Branch $branch is not release/vX.Y.Z"; continue
+              fi
+              if [ -n "$(printf '%s\n' "$tags" | awk -v t="$version" '$2 == t')" ]; then
+                fail "$commit" "$version is already a tag on another commit; release/$version cannot reuse it"; continue
+              fi
+              if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "${version#v}" \
+                  | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "${latest#v}" ]; then
+                fail "$commit" "$branch is not above the latest tag, $latest"; continue
+              fi
+            elif [ "$mode" = releases-only ]; then
+              echo "Not a release/vX.Y.Z merge, and this repo tags releases only. Nothing to do."
+              continue
+            elif [ -z "$latest" ]; then
+              fail "$commit" "No vX.Y.Z tag yet. Tag the starting version by hand first (docs/tag-release.md in atonetti/claude-config)."
+              continue
+            else
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              version="v$major.$minor.$((patch + 1))"
+            fi
+
+            if [ -n "$number" ]; then
+              message="$version: ${title:-$branch} (#$number)"
+            else
+              message="$version: $subject"
+            fi
+            tag_object=$(gh api -X POST "repos/$REPO/git/tags" \
+              -f tag="$version" -f message="$message" -f object="$commit" -f type=commit \
+              -f 'tagger[name]=github-actions[bot]' \
+              -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' \
+              -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" | jq -r .sha)
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$version" -f sha="$tag_object" > /dev/null
+            tags=$(printf '%s\n%s %s' "$tags" "$commit" "$version")
+            echo "Tagged $commit as $version"
+            echo "Tagged \`${commit:0:7}\` as **$version**: ${message#*: }" >> "$summary"
+          done
