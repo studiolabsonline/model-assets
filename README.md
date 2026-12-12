@@ -41,7 +41,7 @@ files, are released under [CC0 1.0](LICENSE).
 
 Every push to `main` gets an annotated tag `vX.Y.Z` from `.github/workflows/tag-release.yml`,
 so what shipped always has a name. A merge from a `release/vX.Y.Z` branch gets that version;
-any other push gets the next patch after the highest tag. To ship several pull requests
+any other push gets the next patch after the highest tag on main. To ship several pull requests
 together, open `release/vX.Y.Z` from `main`, point them at it, and merge it into `main` in one
 pull request. Numbering is ordinary semver: major for a breaking change, minor for a new
 feature, patch for a fix. A tag only labels what shipped and never starts a deploy. Tagging
