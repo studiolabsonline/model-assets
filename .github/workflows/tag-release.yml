@@ -7,6 +7,8 @@
 # The tag only labels the commit: it starts no deploy. Canonical copy and docs:
 # atonetti/claude-config, .github/workflows/tag-release.yml and docs/tag-release.md.
 # Copy it unchanged into each repo; anything repo-specific goes in .github/tag-release.conf.
+# A repo variable CI_RUNNER (a runner label, such as laurens-linux) moves the job to a
+# self-hosted runner, which needs gh, jq and git; delete the variable to come back to GitHub's.
 name: Tag release
 
 on:
@@ -25,7 +27,7 @@ concurrency:
 
 jobs:
   tag:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 2
     steps:
       - name: Tag the pushed commit
